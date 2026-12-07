@@ -2,6 +2,8 @@ use serde::Serialize;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use tauri::Manager;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,6 +146,103 @@ fn load_packing_result(path: Option<String>) -> Result<PackingResult, String> {
     parse_result_csv(&content, &path)
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackingRunResult {
+    result_path: String,
+    removed_path: Option<String>,
+    stdout: String,
+    stderr: String,
+}
+
+/// 定位装箱工具启动器：开发期在项目目录，打包后在 resource_dir。
+fn find_packing_launcher(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let relative = Path::new("3dbinpacking-macos-arm64").join("bin").join("3dbinpacking");
+
+    if let Ok(resources) = app.path().resource_dir() {
+        let candidate = resources.join(&relative);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or_else(|| "无法定位项目根目录".to_string())?
+        .join(&relative);
+    if dev.is_file() {
+        return Ok(dev);
+    }
+
+    Err(format!("找不到装箱工具启动器：{}", dev.display()))
+}
+
+/// 选择输入目录后运行装箱 jar，产出写到输入目录同级的 output/result.csv。
+#[tauri::command]
+fn run_packing(input_dir: String, app: tauri::AppHandle) -> Result<PackingRunResult, String> {
+    let input_dir = PathBuf::from(&input_dir);
+    if !input_dir.is_dir() {
+        return Err(format!("输入目录不存在：{}", input_dir.display()));
+    }
+    for required in ["Container.csv", "CargoOrder.csv"] {
+        let file = input_dir.join(required);
+        if !file.is_file() {
+            return Err(format!("输入目录缺少 {}：{}", required, file.display()));
+        }
+    }
+
+    let launcher = find_packing_launcher(&app)?;
+    let output_dir = input_dir
+        .parent()
+        .ok_or_else(|| "输入目录没有上级目录，无法确定 output 位置".to_string())?
+        .join("output");
+    fs::create_dir_all(&output_dir)
+        .map_err(|e| format!("创建输出目录 {} 失败：{}", output_dir.display(), e))?;
+
+    let result_path = output_dir.join("result.csv");
+    let removed_path = output_dir.join("packing-removed.csv");
+    let _ = fs::remove_file(&result_path);
+    let _ = fs::remove_file(&removed_path);
+
+    let mut command = Command::new(&launcher);
+    command
+        .arg("--input").arg(&input_dir)
+        .arg("--output").arg(&result_path);
+
+    let output = command
+        .output()
+        .map_err(|e| format!("启动装箱程序失败：{}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    match output.status.code() {
+        Some(0) => {}
+        Some(2) => return Err(format!("装箱失败：所有型号都放不下任何货物。\n{}", stdout)),
+        code => {
+            return Err(format!(
+                "装箱失败（退出码 {:?}）：{}\n{}",
+                code, stderr, stdout
+            ))
+        }
+    }
+
+    if !result_path.is_file() {
+        return Err(format!("装箱程序未产出结果文件：{}", result_path.display()));
+    }
+
+    Ok(PackingRunResult {
+        result_path: result_path.to_string_lossy().into_owned(),
+        removed_path: if removed_path.is_file() {
+            Some(removed_path.to_string_lossy().into_owned())
+        } else {
+            None
+        },
+        stdout,
+        stderr,
+    })
+}
+
 #[tauri::command]
 fn greet(name: &str) -> String {
     format!("你好，{name}！这是来自 Rust 的问候。")
@@ -153,7 +252,7 @@ fn greet(name: &str) -> String {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![greet, load_packing_result])
+        .invoke_handler(tauri::generate_handler![greet, load_packing_result, run_packing])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -173,8 +272,11 @@ mod tests {
     }
 
     #[test]
-    fn finds_and_parses_workspace_result_csv() {
-        let path = find_result_csv().expect("result.csv should be found from the workspace");
+    fn parses_example_result_csv() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("outexample/result.csv");
         let content = fs::read_to_string(&path).unwrap();
         let result = parse_result_csv(&content, &path).unwrap();
         assert_eq!(result.container_code, "CC2");

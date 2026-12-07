@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import ThreeViewer from './components/ThreeViewer.vue'
 
@@ -8,38 +9,55 @@ interface LoadStatus {
   message: string
 }
 
+interface PackingRunResult {
+  resultPath: string
+  removedPath: string | null
+  stdout: string
+  stderr: string
+}
+
 const viewerRef = ref<InstanceType<typeof ThreeViewer> | null>(null)
 const reloading = ref(false)
 const loadStatus = ref<LoadStatus | null>(null)
 
-/** 用 Tauri 原生对话框选择 CSV，再把路径交给 Rust command 读取并渲染 */
-async function handlePickFile(): Promise<void> {
+/** 选输入目录 → 运行装箱 jar → 读输出目录的 result.csv → ThreeViewer 渲染 */
+async function handleRunPacking(): Promise<void> {
   if (reloading.value) return
+  const reload = viewerRef.value?.reload
+  if (!reload) return
 
-  let path: string | null
+  let dir: string | null
   try {
-    path = await open({
+    dir = await open({
       multiple: false,
-      directory: false,
-      filters: [{ name: '装箱结果 CSV', extensions: ['csv'] }],
+      directory: true,
+      title: '选择输入目录（含 Container.csv 与 CargoOrder.csv）',
     })
   } catch (error) {
     loadStatus.value = {
       ok: false,
-      message: `打开文件对话框失败：${error}（网页调试模式不支持，请用 npm run tauri dev）`,
+      message: `打开目录对话框失败：${error}（网页调试模式不支持，请用 npm run tauri dev）`,
     }
     return
   }
-  if (!path) return // 用户取消
+  if (!dir) return // 用户取消
 
-  const reload = viewerRef.value?.reload
-  if (!reload) return
   reloading.value = true
   loadStatus.value = null
   try {
-    loadStatus.value = await reload(path)
+    const run = await invoke<PackingRunResult>('run_packing', { inputDir: dir })
+    const status = await reload(run.resultPath)
+    if (!status.ok) {
+      loadStatus.value = status
+    } else {
+      loadStatus.value = {
+        ok: true,
+        message: `装箱完成：${status.message}` +
+          (run.removedPath ? '；有移出项，详见 packing-removed.csv' : ''),
+      }
+    }
   } catch (error) {
-    loadStatus.value = { ok: false, message: `读取失败：${error}` }
+    loadStatus.value = { ok: false, message: `装箱失败：${error}` }
   } finally {
     reloading.value = false
   }
@@ -98,8 +116,8 @@ function onHovered(box: SelectedBox | null): void {
       <div class="viewer-header">
         <span class="viewer-title">三维展示区</span>
         <div class="viewer-header-actions">
-          <button class="reload-btn" :disabled="reloading" @click="handlePickFile">
-            {{ reloading ? '读取中…' : '选择文件读取' }}
+          <button class="reload-btn" :disabled="reloading" @click="handleRunPacking">
+            {{ reloading ? '装箱中…' : '选择输入目录并装箱' }}
           </button>
           <span class="viewer-badge">
             {{ loaded ? `已加载 ${loaded.total} 件` : '加载中…' }}

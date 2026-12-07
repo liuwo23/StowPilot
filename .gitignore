@@ -8,6 +8,7 @@ src-tauri/gen/
 
 # 自带 JRE 的装箱工具（平台绑定二进制，40MB，随发行包单独分发）
 3dbinpacking-macos-arm64/
+3dbindpacking/
 
 # 运行产出数据
 output/
