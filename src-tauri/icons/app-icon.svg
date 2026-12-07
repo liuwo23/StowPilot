@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#0969da"/>
+  <!-- 箱体正面 -->
+  <path d="M112 176 L256 128 L400 176 L400 352 L256 400 L112 352 Z" fill="#ffffff" opacity="0.95"/>
+  <!-- 顶面分割 -->
+  <path d="M112 176 L256 224 L400 176" fill="none" stroke="#0969da" stroke-width="12" stroke-linejoin="round"/>
+  <!-- 竖向分割 -->
+  <path d="M256 224 L256 400" fill="none" stroke="#0969da" stroke-width="12"/>
+</svg>

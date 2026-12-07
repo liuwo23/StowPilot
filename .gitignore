@@ -1,0 +1,26 @@
+# Node
+node_modules/
+dist/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# 自带 JRE 的装箱工具（平台绑定二进制，40MB，随发行包单独分发）
+3dbinpacking-macos-arm64/
+
+# 运行产出数据
+output/
+
+# 本地工具数据 / 缓存
+.codegraph/
+.workbuddy/
+
+# 编辑器 / 系统 / 压缩包
+.vscode/
+.idea/
+.DS_Store
+*.log
+*.tar.gz
+*.7z
+
