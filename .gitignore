@@ -25,3 +25,4 @@ output/
 *.tar.gz
 *.7z
 
+.ai-memory/
