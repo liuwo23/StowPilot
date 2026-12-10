@@ -387,6 +387,47 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && $("genModal").classList.contains("show")) closeModal();
 });
 
+/* ---------- inline import ---------- */
+function setImportStatus(id, html, isError = false) {
+  const el = $(id);
+  el.innerHTML = html;
+  el.setAttribute("role", isError ? "alert" : "status");
+}
+const fileChip = (name) => `<span class="file-chip mono">${escapeAttr(name)}</span>`;
+async function importInto(files, target) {
+  if (!files || !files.length) return;
+  const list = Array.from(files);
+  const statusId = target === "container" ? "cImportStatus" : "gImportStatus";
+  setImportStatus(statusId, `${fileChip(list[0].name)} <span>正在解析…</span>`);
+  try {
+    const parsed = await parseFiles(list);
+    if (target === "container") {
+      if (!parsed.container) throw new Error("未识别容器尺寸：CSV 需包含长 / 宽 / 高列");
+      writeContainer(parsed.container);
+      updateHints();
+      setImportStatus(statusId, `${fileChip(list[0].name)} <span class="ok">已应用 ${parsed.container.w} × ${parsed.container.h} × ${parsed.container.d} cm</span>`);
+    } else {
+      if (!parsed.items || !parsed.items.length) throw new Error("未识别货物数据：CSV 需包含长 / 宽 / 高列");
+      items = parsed.items.map((x) => ({ ...x }));
+      renderCargoRows();
+      const total = items.reduce((s, x) => s + x.qty, 0);
+      setImportStatus(statusId, `${fileChip(list[0].name)} <span class="ok">已导入 ${items.length} 类 · ${total} 件</span>`);
+    }
+  } catch (e) {
+    setImportStatus(statusId, `${fileChip(list[0].name)} <span class="err">${escapeAttr(e.message || "解析失败")}</span>`, true);
+  }
+}
+function bindImport(inputId, btnId, target) {
+  const input = $(inputId);
+  $(btnId).addEventListener("click", () => input.click());
+  input.addEventListener("change", (e) => {
+    importInto(e.target.files, target);
+    e.target.value = "";
+  });
+}
+bindImport("cImportInput", "cImportBtn", "container");
+bindImport("gImportInput", "gImportBtn", "cargo");
+
 /* ---------- init ---------- */
 let savedTheme = "light";
 try { savedTheme = localStorage.getItem("cargodeck-theme") || "light"; } catch (_) { /* storage unavailable */ }

@@ -46,21 +46,36 @@
     <!-- LEFT: input -->
     <aside class="panel">
       <section class="card">
-        <div class="card-head"><h2>容器尺寸</h2><span class="tag">CM</span></div>
+        <div class="card-head">
+          <h2>容器尺寸</h2>
+          <div class="head-actions">
+            <span class="tag">CM</span>
+            <button class="btn tiny" id="cImportBtn" aria-label="导入容器尺寸文件" title="导入容器尺寸文件"><svg class="icon" aria-hidden="true" style="width:12px;height:12px"><use href="#i-upload"/></svg>导入</button>
+          </div>
+        </div>
         <div class="card-body">
           <div class="dim-row">
             <label class="field"><span>长 Length</span><input id="cL" type="number" min="1" value="130" /></label>
             <label class="field"><span>宽 Width</span><input id="cW" type="number" min="1" value="100" /></label>
             <label class="field"><span>高 Height</span><input id="cH" type="number" min="1" value="120" /></label>
           </div>
-          <div class="hint-line"><svg class="icon" style="width:13px;height:13px"><use href="#i-box"/></svg>容积 <b id="volHint">1,560,000</b> cm³</div>
+          <div class="hint-line"><svg class="icon" aria-hidden="true" style="width:13px;height:13px"><use href="#i-box"/></svg>容积 <b id="volHint">1,560,000</b> cm³</div>
+          <input type="file" id="cImportInput" accept=".csv,.txt,text/csv" aria-label="选择容器尺寸文件" hidden />
+          <div class="import-status" id="cImportStatus" role="status" aria-live="polite"><span class="muted">支持 Container.csv（长 / 宽 / 高）</span></div>
         </div>
       </section>
 
       <section class="card grow">
         <div class="card-head">
           <h2>货物清单</h2>
-          <button class="btn tiny" id="addBtn"><svg class="icon" style="width:12px;height:12px"><use href="#i-plus"/></svg>添加</button>
+          <div class="head-actions">
+            <button class="btn tiny" id="gImportBtn" aria-label="导入货物清单文件" title="导入货物清单文件"><svg class="icon" aria-hidden="true" style="width:12px;height:12px"><use href="#i-upload"/></svg>导入</button>
+            <button class="btn tiny" id="addBtn"><svg class="icon" aria-hidden="true" style="width:12px;height:12px"><use href="#i-plus"/></svg>添加</button>
+          </div>
+        </div>
+        <div class="card-body import-body">
+          <input type="file" id="gImportInput" accept=".csv,.txt,text/csv" multiple aria-label="选择货物清单文件" hidden />
+          <div class="import-status" id="gImportStatus" role="status" aria-live="polite"><span class="muted">支持 CargoOrder.csv，可多选</span></div>
         </div>
         <div class="table-wrap">
           <table class="grid">
