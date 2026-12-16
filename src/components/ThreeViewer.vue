@@ -8,7 +8,7 @@
  *
  * 数据来自 Rust command `load_packing_result`，读取 Java 程序产出的 result.csv。
  */
-import { onBeforeUnmount, onMounted, shallowRef } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, shallowRef } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
@@ -70,9 +70,34 @@ let pointerInside = false
 let hoveredBox: THREE.Mesh | null = null
 const animatingBoxes = new Set<THREE.Mesh>()
 
+// 跟随鼠标的货物信息面板（普通数据，可安全 reactive）
+const hoverTip = reactive<{
+  placement: Placement | null
+  color: string
+  x: number
+  y: number
+}>({ placement: null, color: '#6366f1', x: 0, y: 0 })
+const TIP_W = 196
+const TIP_H = 150
+
 // 场景常量（与 viewer/ThreeScene.js 一致）
-const BACKGROUND = '#263238'
 const GRID_SPACING = 10
+
+// 舞台配色直接读主题 CSS 变量，浅/深两套由 tokens.css 定义，跟随 <html data-theme>
+function readStageColors() {
+  const css = getComputedStyle(document.documentElement)
+  const read = (name: string, fallback: string) =>
+    new THREE.Color(css.getPropertyValue(name).trim() || fallback)
+  return {
+    background: read('--canvas', '#f7f9fd'),
+    grid: read('--grid-line', '#cbd5e1'),
+    axis: read('--wire-line', '#94a3b8'),
+  }
+}
+
+let stageGrid: THREE.GridHelper | null = null
+let stageAxes: THREE.ArrowHelper[] = []
+let themeObserver: MutationObserver | null = null
 
 // 容器样式常量（与 viewer/src/api.ts 一致）
 const CONTAINER_BOX_COLOR = 0x888888
@@ -231,6 +256,8 @@ function disposeScene(root: THREE.Object3D): void {
 function clearContent(): void {
   setHovered(null)
   animatingBoxes.clear()
+  stageGrid = null
+  stageAxes = []
   if (!contentGroup || !scene) return
   scene.remove(contentGroup)
   disposeScene(contentGroup)
@@ -269,26 +296,29 @@ function buildContent(spec: ContainerSpec, placements: Placement[]): CargoStat[]
     statsMap.set(placement.cargoCode, stat)
   }
 
-  // viewer: 网格尺寸 = max(容器 y, 容器 x) + 3 格间距，0x42a5f5
+  // viewer: 网格尺寸 = max(容器 y, 容器 x) + 3 格间距；配色随主题
+  const colors = readStageColors()
   const gridSize = Math.max(spec.dy, spec.dx) + GRID_SPACING * 3
   const grid = new THREE.GridHelper(
     gridSize,
     Math.round(gridSize / GRID_SPACING),
-    0x42a5f5,
-    0x42a5f5,
+    colors.grid,
+    colors.grid,
   )
   grid.position.set(gridSize / 2 - GRID_SPACING, 0, gridSize / 2 - GRID_SPACING)
   contentGroup.add(grid)
+  stageGrid = grid
 
-  // viewer 用白色 ArrowHelper 画容器 Y / X 轴
+  // ArrowHelper 画容器 Y / X 轴，颜色随主题
   const origin = new THREE.Vector3(-GRID_SPACING - 1, 0, -GRID_SPACING - 1)
   const yAxis = new THREE.ArrowHelper(
-    new THREE.Vector3(1, 0, 0), origin, spec.dy + GRID_SPACING, 0xffffff, 1, 1,
+    new THREE.Vector3(1, 0, 0), origin, spec.dy + GRID_SPACING, colors.axis, 1, 1,
   )
   const xAxis = new THREE.ArrowHelper(
-    new THREE.Vector3(0, 0, 1), origin, spec.dx + GRID_SPACING, 0xffffff, 1, 1,
+    new THREE.Vector3(0, 0, 1), origin, spec.dx + GRID_SPACING, colors.axis, 1, 1,
   )
   contentGroup.add(yAxis, xAxis)
+  stageAxes = [yAxis, xAxis]
 
   scene.add(contentGroup)
   fitCameraToBox(
@@ -309,7 +339,7 @@ function addScene(): void {
 
   scene = new THREE.Scene()
   renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
-  renderer.setClearColor(BACKGROUND)
+  renderer.setClearColor(readStageColors().background)
   renderer.setSize(width, height)
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
   el.appendChild(renderer.domElement)
@@ -369,6 +399,14 @@ function updatePointer(event: MouseEvent): void {
   pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1
   pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1
   pointerInside = true
+
+  // 面板相对舞台定位：默认右下偏移 16px，贴近右/下边缘时翻到另一侧
+  const mx = event.clientX - rect.left
+  const my = event.clientY - rect.top
+  const flipX = mx + TIP_W + 24 > rect.width
+  const flipY = my + TIP_H + 24 > rect.height
+  hoverTip.x = flipX ? mx - TIP_W - 16 : mx + 16
+  hoverTip.y = flipY ? my - TIP_H - 16 : my + 16
 }
 
 /** 同类联动：同类货物提亮，其余淡出；code 为 null 时恢复全部 */
@@ -413,8 +451,12 @@ function setHovered(mesh: THREE.Mesh | null): void {
     hoveredBox.userData.hoverEdges.visible = true
     hoveredBox.userData.targetY = hoveredBox.userData.liftedY
     animatingBoxes.add(hoveredBox)
-    emit('hovered', hoveredBox.userData.placement as Placement)
+    const placement = hoveredBox.userData.placement as Placement
+    hoverTip.placement = placement
+    hoverTip.color = `#${(hoveredBox.userData.baseColor as THREE.Color).getHexString(THREE.SRGBColorSpace)}`
+    emit('hovered', placement)
   } else {
+    hoverTip.placement = null
     emit('hovered', null)
   }
 }
@@ -473,6 +515,21 @@ function renderScene(): void {
   if (renderer && scene && camera) renderer.render(scene, camera)
 }
 
+/** 主题切换：只换底色/网格/坐标轴颜色，不重建场景，保留相机视角 */
+function applyStageTheme(): void {
+  const colors = readStageColors()
+  renderer?.setClearColor(colors.background)
+  if (stageGrid) {
+    // GridHelper 用顶点色，material.color 无效，须改 color attribute
+    const attr = stageGrid.geometry.getAttribute('color') as THREE.BufferAttribute
+    const c = colors.grid
+    for (let i = 0; i < attr.count; i++) attr.setXYZ(i, c.r, c.g, c.b)
+    attr.needsUpdate = true
+  }
+  for (const axis of stageAxes) axis.setColor(colors.axis)
+  renderScene()
+}
+
 defineExpose({ fitCameraToBox, reload: loadResult })
 
 function animate(): void {
@@ -520,11 +577,19 @@ onMounted(() => {
   renderScene()
   animate()
   void loadResult()
+
+  // 主题切换由 html[data-theme] 驱动，监听属性变化刷新舞台配色
+  themeObserver = new MutationObserver(() => applyStageTheme())
+  themeObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-theme'],
+  })
 })
 
 onBeforeUnmount(() => {
   window.cancelAnimationFrame(frameId)
   resizeObserver?.disconnect()
+  themeObserver?.disconnect()
   controls?.removeEventListener('change', onControlsChange)
   controls?.dispose()
   renderer?.domElement.removeEventListener('click', onCanvasClick)
@@ -544,17 +609,152 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="mountEl" class="three-mount" />
+  <div ref="mountEl" class="three-mount">
+    <div
+      v-if="hoverTip.placement"
+      class="object-tip"
+      :style="{ left: `${hoverTip.x}px`, top: `${hoverTip.y}px` }"
+    >
+      <div class="tip-inner">
+        <div class="tip-head">
+          <span class="tip-swatch" :style="{ background: hoverTip.color }" />
+          <span class="tip-code">{{ hoverTip.placement.cargoCode }}</span>
+          <span class="tip-index">#{{ hoverTip.placement.no }}</span>
+        </div>
+        <div class="tip-section-label">当前位置 <span>cm</span></div>
+        <div class="tip-coords">
+          <div class="coord"><span class="axis">X</span><b>{{ Math.round(hoverTip.placement.x) }}</b></div>
+          <div class="coord"><span class="axis">Y</span><b>{{ Math.round(hoverTip.placement.y) }}</b></div>
+          <div class="coord"><span class="axis">Z</span><b>{{ Math.round(hoverTip.placement.z) }}</b></div>
+        </div>
+        <div class="tip-foot">
+          <span>尺寸</span>
+          <span class="mono">{{ Math.round(hoverTip.placement.length) }} × {{ Math.round(hoverTip.placement.width) }} × {{ Math.round(hoverTip.placement.height) }}</span>
+        </div>
+      </div>
+    </div>
+  </div>
 </template>
 
 <style scoped>
 .three-mount {
+  position: relative;
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: #263238;
+  background: var(--canvas, #263238);
 }
 .three-mount :deep(canvas) {
   display: block;
+}
+
+/* 跟随鼠标的货物信息面板：定位层不做动画，仅内容淡入，避免跟随时拖影 */
+.object-tip {
+  position: absolute;
+  z-index: 10;
+  width: 196px;
+  pointer-events: none;
+  will-change: left, top;
+}
+.tip-inner {
+  background: var(--tooltip-bg);
+  color: var(--tooltip-fg);
+  border: 1px solid rgba(148, 163, 184, .28);
+  border-radius: var(--r);
+  padding: 9px 11px 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .38), 0 2px 6px rgba(0, 0, 0, .3);
+  animation: tip-in .18s cubic-bezier(.16, 1, .3, 1) both;
+  position: relative;
+  overflow: hidden;
+}
+/* 顶部细色条：延续工作台的品牌强调色，货物类别色由 swatch 单独编码，避免重复 */
+.tip-inner::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--tooltip-accent);
+}
+@keyframes tip-in {
+  from { opacity: 0; transform: translateY(5px) scale(.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.tip-head {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 1px 0 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid rgba(148, 163, 184, .2);
+}
+.tip-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+  align-self: center;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, .14);
+}
+.tip-code {
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: .01em;
+}
+.tip-index {
+  margin-left: auto;
+  font: 500 10px var(--mono);
+  color: var(--tooltip-accent);
+  opacity: .85;
+}
+.tip-section-label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  letter-spacing: .04em;
+  color: var(--tooltip-fg);
+  opacity: .55;
+  margin-bottom: 6px;
+}
+.tip-section-label span {
+  font-family: var(--mono);
+  opacity: .8;
+}
+.tip-coords {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  margin-bottom: 9px;
+}
+.coord {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  background: rgba(148, 163, 184, .1);
+  border-radius: var(--r-sm);
+  padding: 5px 6px;
+}
+.coord .axis {
+  font: 600 9px var(--mono);
+  color: var(--tooltip-accent);
+  letter-spacing: .06em;
+}
+.coord b {
+  font: 600 14px var(--mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.tip-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, .2);
+  font-size: 10px;
+  opacity: .72;
+}
+.tip-foot .mono {
+  font-size: 11px;
+  opacity: 1;
 }
 </style>
