@@ -6,22 +6,28 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 
-# 自带 JRE 的装箱工具（平台绑定二进制，40MB，随发行包单独分发）
+# 自带 JRE 的装箱工具（平台绑定二进制，随发行包单独分发）
 3dbinpacking-macos-arm64/
 3dbindpacking/
+# Windows 算法 jar 由 banckend 下 mvn package 生成，仓库只保留启动脚本
+3dbinpacking-windows-x64/lib/*.jar
 
 # 运行产出数据
 output/
+.pack-work/
+packing-*.csv
 
 # 本地工具数据 / 缓存
 .codegraph/
 .workbuddy/
+.memsearch/
 
 # 编辑器 / 系统 / 压缩包
 .vscode/
 .idea/
 .DS_Store
 *.log
+*.zip
 *.tar.gz
 *.7z
 
