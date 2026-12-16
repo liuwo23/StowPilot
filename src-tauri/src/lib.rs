@@ -1,9 +1,27 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tauri::Manager;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContainerInput {
+    length: i32,
+    width: i32,
+    height: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CargoInput {
+    code: String,
+    length: i32,
+    width: i32,
+    height: i32,
+    qty: i32,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,7 +175,12 @@ struct PackingRunResult {
 
 /// 定位装箱工具启动器：开发期在项目目录，打包后在 resource_dir。
 fn find_packing_launcher(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let relative = Path::new("3dbinpacking-macos-arm64").join("bin").join("3dbinpacking");
+    // Windows 用随项目的 bat（转调自带 jar），其余平台沿用 mac 的 jlink 启动器。
+    let relative = if cfg!(windows) {
+        Path::new("3dbinpacking-windows-x64").join("bin").join("3dbinpacking.bat")
+    } else {
+        Path::new("3dbinpacking-macos-arm64").join("bin").join("3dbinpacking")
+    };
 
     if let Ok(resources) = app.path().resource_dir() {
         let candidate = resources.join(&relative);
@@ -243,6 +266,65 @@ fn run_packing(input_dir: String, app: tauri::AppHandle) -> Result<PackingRunRes
     })
 }
 
+/// 工作台直接装箱：把前端编辑的容器/货物写成 CSV，调用同一个启动器，返回结构化结果。
+#[tauri::command]
+fn pack_from_data(
+    container: ContainerInput,
+    cargo: Vec<CargoInput>,
+    app: tauri::AppHandle,
+) -> Result<PackingResult, String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or_else(|| "无法定位项目根目录".to_string())?;
+    let input_dir = root.join(".pack-work").join("input");
+    fs::create_dir_all(&input_dir)
+        .map_err(|e| format!("创建工作目录失败：{}", e))?;
+
+    let mut container_csv = String::from("Code,Length,Width,Height\n");
+    container_csv.push_str(&format!(
+        "C1,{},{},{}\n", container.length, container.width, container.height
+    ));
+    fs::write(input_dir.join("Container.csv"), container_csv)
+        .map_err(|e| format!("写入 Container.csv 失败：{}", e))?;
+
+    let mut cargo_csv = String::from("Code,Length,Width,Height,Count\n");
+    for item in cargo.iter().filter(|c| c.qty > 0) {
+        cargo_csv.push_str(&format!(
+            "{},{},{},{},{}\n",
+            item.code, item.length, item.width, item.height, item.qty
+        ));
+    }
+    fs::write(input_dir.join("CargoOrder.csv"), cargo_csv)
+        .map_err(|e| format!("写入 CargoOrder.csv 失败：{}", e))?;
+
+    let output_dir = root.join(".pack-work").join("output");
+    fs::create_dir_all(&output_dir)
+        .map_err(|e| format!("创建输出目录失败：{}", e))?;
+    let result_path = output_dir.join("result.csv");
+    let _ = fs::remove_file(&result_path);
+
+    let launcher = find_packing_launcher(&app)?;
+    let mut command = Command::new(&launcher);
+    command
+        .arg("--input").arg(&input_dir)
+        .arg("--output").arg(&result_path);
+    let output = command
+        .output()
+        .map_err(|e| format!("启动装箱程序失败：{}", e))?;
+
+    if output.status.code() != Some(0) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!("装箱失败：{}\n{}", stderr, stdout));
+    }
+    if !result_path.is_file() {
+        return Err("装箱程序未产出结果文件".to_string());
+    }
+    let content = fs::read_to_string(&result_path)
+        .map_err(|e| format!("读取结果失败：{}", e))?;
+    parse_result_csv(&content, &result_path)
+}
+
 #[tauri::command]
 fn greet(name: &str) -> String {
     format!("你好，{name}！这是来自 Rust 的问候。")
@@ -252,7 +334,7 @@ fn greet(name: &str) -> String {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![greet, load_packing_result, run_packing])
+        .invoke_handler(tauri::generate_handler![greet, load_packing_result, run_packing, pack_from_data])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
