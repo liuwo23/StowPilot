@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import ThreeViewer from './components/ThreeViewer.vue'
+import { DEFAULT_VEHICLE_ID, VEHICLES, findVehicle } from './config/vehicles'
 
 /* ---------- types ---------- */
 interface CargoItem {
@@ -49,7 +50,8 @@ const DEFAULT_ITEMS: CargoItem[] = [
 ]
 
 const theme = ref<'light' | 'dark'>('dark')
-const container = ref({ length: 130, width: 100, height: 120 })
+const selectedVehicleId = ref(DEFAULT_VEHICLE_ID)
+const container = ref({ ...findVehicle(DEFAULT_VEHICLE_ID)!.inner })
 const items = ref<CargoItem[]>(DEFAULT_ITEMS.map((x) => ({ ...x })))
 const result = ref<PackResult | null>(null)
 const stats = ref<CargoStat[]>([])
@@ -62,6 +64,7 @@ const overlayText = ref('在左侧填写容器与货物，点击「生成装箱�
 const statusMessage = ref('')
 const elapsedMs = ref(0)
 const activeView = ref<string>('')
+const stageScope = ref<'vehicle' | 'container'>('vehicle')
 
 const viewerRef = ref<InstanceType<typeof ThreeViewer> | null>(null)
 const cargoFileInput = ref<HTMLInputElement | null>(null)
@@ -195,6 +198,26 @@ function toggleTheme(): void {
 }
 
 /* ---------- actions ---------- */
+const selectedVehicle = computed(() => findVehicle(selectedVehicleId.value) ?? null)
+
+function onVehicleChange(): void {
+  const v = selectedVehicle.value
+  viewerRef.value?.setVehicle(v)
+  if (!v) {
+    importMessage.value = '自定义容器：可手填尺寸或导入 Container.csv'
+    return
+  }
+  container.value = { ...v.inner }
+  importMessage.value = `已选 ${v.name} · 货厢内净 ${v.inner.length} × ${v.inner.width} × ${v.inner.height} cm`
+}
+
+function onContainerManualChange(): void {
+  if (selectedVehicleId.value !== 'CUSTOM') {
+    selectedVehicleId.value = 'CUSTOM'
+    viewerRef.value?.setVehicle(null)
+  }
+}
+
 function addItem(): void {
   items.value.push({
     code: `CO${String(items.value.length + 1).padStart(2, '0')}`,
@@ -238,7 +261,7 @@ async function runPacking(): Promise<void> {
 
 function loadExample(): void {
   items.value = DEFAULT_ITEMS.map((x) => ({ ...x }))
-  container.value = { length: 130, width: 100, height: 120 }
+  if (selectedVehicle.value) container.value = { ...selectedVehicle.value.inner }
   void runPacking()
 }
 
@@ -254,9 +277,42 @@ function onSelected(box: Placement | null): void {
   selected.value = box
 }
 
-function setView(preset: 'iso' | 'top' | 'front' | 'side' | 'reset'): void {
+function setView(preset: 'iso' | 'top' | 'front' | 'side' | 'cabin' | 'reset'): void {
   activeView.value = preset
   viewerRef.value?.setView(preset)
+}
+
+function setStageScope(scope: 'vehicle' | 'container'): void {
+  stageScope.value = scope
+  viewerRef.value?.setStageScope(scope)
+}
+
+const RESULT_HEADER =
+  'No,ContainerCode,ContainerLength,ContainerWidth,ContainerHeight,UtilizationPercent,CargoCode,X,Y,Z,Length,Width,Height'
+
+function csvCell(value: string | number): string {
+  const s = String(value)
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+}
+
+/** 导出与 outexample/result.csv 同口径的装箱结果 */
+function exportResultCsv(): void {
+  const r = result.value
+  if (!r) return
+  const lines = [RESULT_HEADER]
+  for (const p of r.placements) {
+    lines.push([
+      p.no, r.containerCode, r.containerLength, r.containerWidth, r.containerHeight,
+      r.utilizationPercent.toFixed(2), p.cargoCode, p.x, p.y, p.z, p.length, p.width, p.height,
+    ].map(csvCell).join(','))
+  }
+  const blob = new Blob(['\uFEFF', lines.join('\r\n'), '\r\n'], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = 'result.csv'
+  a.click()
+  URL.revokeObjectURL(url)
 }
 
 /* ---------- CSV import ---------- */
@@ -348,6 +404,8 @@ async function importContainer(files: FileList | null): Promise<void> {
     container.value = {
       length: num(idx.length), width: num(idx.width), height: num(idx.height),
     }
+    selectedVehicleId.value = 'CUSTOM'
+    viewerRef.value?.setVehicle(null)
     importMessage.value = `已应用容器 ${container.value.length} × ${container.value.width} × ${container.value.height} cm`
   } catch (error) {
     importMessage.value = `导入失败：${error}`
@@ -359,6 +417,7 @@ onMounted(() => {
   let saved: string | null = null
   try { saved = localStorage.getItem('cargodeck-theme') } catch { /* noop */ }
   applyTheme(saved === 'dark' || saved === 'light' ? saved : 'dark')
+  viewerRef.value?.setVehicle(selectedVehicle.value)
 })
 </script>
 
@@ -371,6 +430,7 @@ onMounted(() => {
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 2v6h-6M3 12a9 9 0 0 1 15-6.7L21 8M3 22v-6h6M21 12a9 9 0 0 1-15 6.7L3 16"/></symbol>
     <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></symbol>
     <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M12 16V4m-5 5 5-5 5 5"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M12 4v12m-5-5 5 5 5-5"/></symbol>
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></symbol>
   </svg>
@@ -392,6 +452,7 @@ onMounted(() => {
           <span>{{ theme === 'dark' ? '浅色' : '深色' }}</span>
         </button>
         <button class="btn" @click="loadExample"><svg class="icon"><use href="#i-refresh" /></svg>载入示例</button>
+        <button class="btn" :disabled="!result" @click="exportResultCsv"><svg class="icon"><use href="#i-download" /></svg>导出 result.csv</button>
         <button class="btn primary" :disabled="running" @click="runPacking">
           <svg class="icon"><use href="#i-spark" /></svg>{{ running ? '计算中…' : '生成装箱方案' }}
         </button>
@@ -445,10 +506,17 @@ onMounted(() => {
             </div>
           </div>
           <div class="card-body">
+            <div class="vehicle-row">
+              <label class="vehicle-label" for="vehicleSelect">车型</label>
+              <select id="vehicleSelect" v-model="selectedVehicleId" class="vehicle-select" @change="onVehicleChange">
+                <option v-for="v in VEHICLES" :key="v.id" :value="v.id">{{ v.name }} · {{ v.inner.length }}×{{ v.inner.width }}×{{ v.inner.height }}</option>
+                <option value="CUSTOM">自定义容器</option>
+              </select>
+            </div>
             <div class="dim-row">
-              <label class="field"><span>长 L</span><input v-model.number="container.length" type="number" min="1" /></label>
-              <label class="field"><span>宽 W</span><input v-model.number="container.width" type="number" min="1" /></label>
-              <label class="field"><span>高 H</span><input v-model.number="container.height" type="number" min="1" /></label>
+              <label class="field"><span>长 L</span><input v-model.number="container.length" type="number" min="1" @input="onContainerManualChange" /></label>
+              <label class="field"><span>宽 W</span><input v-model.number="container.width" type="number" min="1" @input="onContainerManualChange" /></label>
+              <label class="field"><span>高 H</span><input v-model.number="container.height" type="number" min="1" @input="onContainerManualChange" /></label>
             </div>
             <div class="hint-line">
               <svg class="icon" style="width:12px;height:12px"><use href="#i-box" /></svg>容积 <b>{{ fmt(volume) }}</b> cm³
@@ -520,15 +588,33 @@ onMounted(() => {
             <div class="controls-hint">左键旋转 · 滚轮缩放 · 右键平移</div>
             <div class="corner br mono">{{ result ? `容器 ${result.containerLength} × ${result.containerWidth} × ${result.containerHeight} cm` : '—' }}</div>
             <div class="view-chip"><i></i><span>{{ result ? `已装入 ${loadedCount} / ${totalPieces}` : '等待生成' }}</span></div>
-            <div class="view-tools" role="toolbar" aria-label="视角预设">
-              <button :class="{ on: activeView === 'iso' }" @click="setView('iso')">等轴测</button>
-              <button :class="{ on: activeView === 'top' }" @click="setView('top')">俯视</button>
-              <button :class="{ on: activeView === 'front' }" @click="setView('front')">正视</button>
-              <button :class="{ on: activeView === 'side' }" @click="setView('side')">侧视</button>
+            <div class="view-tools" role="toolbar" aria-label="舞台控制">
+              <div class="hud-id">
+                <b>{{ selectedVehicle?.code ?? 'CUSTOM' }}</b>
+                <span>{{ selectedVehicle?.name ?? '自定义容器' }}</span>
+              </div>
               <span class="tb-sep"></span>
-              <button @click="setView('reset')">复位</button>
+              <div class="hud-views">
+                <button :class="{ on: activeView === 'iso' }" @click="setView('iso')">等轴测</button>
+                <button :class="{ on: activeView === 'top' }" @click="setView('top')">俯视</button>
+                <button :class="{ on: activeView === 'front' }" @click="setView('front')">正视</button>
+                <button :class="{ on: activeView === 'side' }" @click="setView('side')">侧视</button>
+                <button :class="{ on: activeView === 'cabin' }" @click="setView('cabin')">尾门</button>
+                <button @click="setView('reset')">复位</button>
+              </div>
+              <template v-if="selectedVehicle">
+                <span class="tb-sep"></span>
+                <div class="hud-views" role="group" aria-label="显示范围">
+                  <button :class="{ on: stageScope === 'vehicle' }" @click="setStageScope('vehicle')">整车</button>
+                  <button :class="{ on: stageScope === 'container' }" @click="setStageScope('container')">仅货厢</button>
+                </div>
+              </template>
+              <span class="tb-sep"></span>
+              <div class="hud-progress">
+                <span class="mono">{{ fulfillment.toFixed(0) }}%</span>
+                <div class="stage-progress"><i :style="{ width: `${Math.min(100, fulfillment)}%` }"></i></div>
+              </div>
             </div>
-            <div class="stage-progress"><i :style="{ width: `${Math.min(100, fulfillment)}%` }"></i></div>
             <div v-if="statusMessage" class="load-status" :class="{ 'is-error': overlay === 'error' }">{{ statusMessage }}</div>
             <div class="stage-overlay" :class="{ show: overlay !== 'idle' }">
               <div class="overlay-inner">
@@ -617,4 +703,13 @@ onMounted(() => {
   pointer-events: none;
 }
 .load-status.is-error { color: var(--danger); }
+.vehicle-row { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+.vehicle-label { font: 9px var(--mono); color: var(--ink-3); letter-spacing: .4px; text-transform: uppercase; flex: none; }
+.vehicle-select {
+  flex: 1; min-width: 0; height: 28px; padding: 0 6px;
+  border: 1px solid var(--line-2); border-radius: var(--r-sm);
+  background: var(--surface-2); color: var(--ink-1);
+  font: 11px var(--mono); outline: none; cursor: pointer;
+}
+.vehicle-select:focus, .vehicle-select:hover { border-color: var(--accent); }
 </style>
