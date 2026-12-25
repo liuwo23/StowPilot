@@ -98,6 +98,8 @@ function readStageColors() {
 let stageGrid: THREE.GridHelper | null = null
 let stageAxes: THREE.ArrowHelper[] = []
 let themeObserver: MutationObserver | null = null
+let currentSpec: ContainerSpec | null = null
+let viewAnim = 0
 
 // 容器样式常量（与 viewer/src/api.ts 一致）
 const CONTAINER_BOX_COLOR = 0x888888
@@ -269,6 +271,13 @@ function clearContent(): void {
 function buildContent(spec: ContainerSpec, placements: Placement[]): CargoStat[] {
   if (!scene) return []
   clearContent()
+  currentSpec = spec
+  if (controls) {
+    const maxDim = Math.max(spec.dy, spec.dz, spec.dx)
+    controls.maxPolarAngle = Math.PI * 0.495
+    controls.minDistance = Math.max(20, maxDim * 0.12)
+    controls.maxDistance = Math.max(200, maxDim * 6)
+  }
 
   contentGroup = new THREE.Group()
   const { group, loadGroup, offsets } = createContainerGroup(spec)
@@ -353,6 +362,9 @@ function addScene(): void {
   controls.enableZoom = true
   controls.autoRotate = false
   controls.addEventListener('change', onControlsChange)
+  controls.addEventListener('start', () => {
+    if (viewAnim) { cancelAnimationFrame(viewAnim); viewAnim = 0 }
+  })
 
   scene.add(new THREE.AmbientLight(0xffffff, 0.6))
   renderer.domElement.addEventListener('click', onCanvasClick)
@@ -511,6 +523,38 @@ function fitCameraToBox(box: THREE.Box3, offset = 1.5): void {
   controls.update()
 }
 
+const VIEW_DIRS: Record<string, [number, number, number]> = {
+  iso: [-1, 0.65, 0.85],
+  top: [0, 1, 0.001],
+  front: [0, 0.12, 1],
+  side: [1, 0.12, 0],
+}
+
+/** 视角预设：围绕容器中心缓动切到标准机位 */
+function setView(preset: 'iso' | 'top' | 'front' | 'side' | 'reset'): void {
+  if (!camera || !controls || !currentSpec) return
+  const spec = currentSpec
+  const center = new THREE.Vector3(spec.dy / 2, spec.dz / 2, spec.dx / 2)
+  const maxDim = Math.max(spec.dy, spec.dz, spec.dx)
+  const fov = (camera.fov * Math.PI) / 180
+  const dist = Math.abs(maxDim / 2 / Math.tan(fov / 2)) * 1.25
+  const dir = VIEW_DIRS[preset === 'reset' ? 'iso' : preset]
+  const targetPos = center.clone().add(new THREE.Vector3(...dir).normalize().multiplyScalar(dist))
+  cancelAnimationFrame(viewAnim)
+  const fromPos = camera.position.clone()
+  const fromTarget = controls.target.clone()
+  const start = performance.now()
+  const step = (now: number) => {
+    const t = Math.min(1, (now - start) / 360)
+    const e = 1 - Math.pow(1 - t, 3)
+    camera?.position.lerpVectors(fromPos, targetPos, e)
+    controls?.target.lerpVectors(fromTarget, center, e)
+    controls?.update()
+    viewAnim = t < 1 ? requestAnimationFrame(step) : 0
+  }
+  viewAnim = requestAnimationFrame(step)
+}
+
 function renderScene(): void {
   if (renderer && scene && camera) renderer.render(scene, camera)
 }
@@ -530,7 +574,7 @@ function applyStageTheme(): void {
   renderScene()
 }
 
-defineExpose({ fitCameraToBox, reload: loadResult })
+defineExpose({ fitCameraToBox, setView, reload: loadResult })
 
 function animate(): void {
   frameId = window.requestAnimationFrame(animate)
@@ -588,6 +632,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.cancelAnimationFrame(frameId)
+  window.cancelAnimationFrame(viewAnim)
   resizeObserver?.disconnect()
   themeObserver?.disconnect()
   controls?.removeEventListener('change', onControlsChange)

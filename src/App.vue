@@ -48,7 +48,7 @@ const DEFAULT_ITEMS: CargoItem[] = [
   { code: 'CO5', length: 25, width: 20, height: 20, qty: 6 },
 ]
 
-const theme = ref<'light' | 'dark'>('light')
+const theme = ref<'light' | 'dark'>('dark')
 const container = ref({ length: 130, width: 100, height: 120 })
 const items = ref<CargoItem[]>(DEFAULT_ITEMS.map((x) => ({ ...x })))
 const result = ref<PackResult | null>(null)
@@ -60,6 +60,8 @@ const overlay = ref<'empty' | 'loading' | 'error' | 'idle'>('empty')
 const overlayTitle = ref('还没有装箱结果')
 const overlayText = ref('在左侧填写容器与货物，点击「生成装箱方案」开始计算。')
 const statusMessage = ref('')
+const elapsedMs = ref(0)
+const activeView = ref<string>('')
 
 const viewerRef = ref<InstanceType<typeof ThreeViewer> | null>(null)
 const cargoFileInput = ref<HTMLInputElement | null>(null)
@@ -74,16 +76,112 @@ const totalPieces = computed(() =>
   items.value.reduce((sum, item) => sum + Math.max(0, Math.floor(item.qty || 0)), 0),
 )
 const colorMap = computed(() => new Map(stats.value.map((s) => [s.code, s.color])))
-const statColor = (code: string): string => colorMap.value.get(code) ?? '#6366f1'
+const statColor = (code: string): string => colorMap.value.get(code) ?? '#f59e0b'
 const loadedCount = computed(() => result.value?.placements.length ?? 0)
 const unplacedCount = computed(() => Math.max(0, totalPieces.value - loadedCount.value))
 const utilization = computed(() => result.value?.utilizationPercent ?? 0)
+const fulfillment = computed(() =>
+  totalPieces.value > 0 ? (loadedCount.value / totalPieces.value) * 100 : 0,
+)
 const stackHeight = computed(() =>
   result.value
     ? Math.max(0, ...result.value.placements.map((p) => p.z + p.height))
     : 0,
 )
+const stackPct = computed(() =>
+  result.value && result.value.containerHeight > 0
+    ? Math.round((stackHeight.value / result.value.containerHeight) * 100)
+    : 0,
+)
 const fmt = (n: number) => Math.round(n).toLocaleString('en-US')
+
+/** 体积加权水平重心相对容器中心的偏移（0% = 居中） */
+const cogShift = computed(() => {
+  const r = result.value
+  if (!r || !r.placements.length) return 0
+  let mass = 0, cx = 0, cy = 0
+  for (const p of r.placements) {
+    const v = p.length * p.width * p.height
+    mass += v
+    cx += (p.x + p.length / 2) * v
+    cy += (p.y + p.width / 2) * v
+  }
+  cx /= mass; cy /= mass
+  const dx = (cx - r.containerLength / 2) / (r.containerLength / 2)
+  const dy = (cy - r.containerWidth / 2) / (r.containerWidth / 2)
+  return Math.round(Math.hypot(dx, dy) * 100)
+})
+
+/** 边界越界件数 */
+const boundsViolations = computed(() => {
+  const r = result.value
+  if (!r) return 0
+  const eps = 0.01
+  return r.placements.filter((p) =>
+    p.x < -eps || p.y < -eps || p.z < -eps ||
+    p.x + p.length > r.containerLength + eps ||
+    p.y + p.width > r.containerWidth + eps ||
+    p.z + p.height > r.containerHeight + eps,
+  ).length
+})
+
+/** 货物两两 AABB 重叠数 */
+const overlapCount = computed(() => {
+  const ps = result.value?.placements ?? []
+  const eps = 0.01
+  let n = 0
+  for (let i = 0; i < ps.length; i++) {
+    for (let j = i + 1; j < ps.length; j++) {
+      const a = ps[i], b = ps[j]
+      const sep =
+        a.x + a.length <= b.x + eps || b.x + b.length <= a.x + eps ||
+        a.y + a.width <= b.y + eps || b.y + b.width <= a.y + eps ||
+        a.z + a.height <= b.z + eps || b.z + b.height <= a.z + eps
+      if (!sep) n++
+    }
+  }
+  return n
+})
+
+/** 装载体检项 */
+const checks = computed(() => {
+  if (!result.value) return []
+  return [
+    { name: '边界合规', ok: boundsViolations.value === 0, desc: boundsViolations.value === 0 ? '全部在容器内' : `${boundsViolations.value} 件越界` },
+    { name: '无重叠', ok: overlapCount.value === 0, desc: overlapCount.value === 0 ? '0 处重叠' : `${overlapCount.value} 处重叠` },
+    { name: '重心稳定', ok: cogShift.value <= 35, desc: `水平偏移 ${cogShift.value}%` },
+    { name: '装载完整', ok: unplacedCount.value === 0, desc: unplacedCount.value === 0 ? '全部装入' : `剩余 ${unplacedCount.value} 件` },
+  ]
+})
+
+/** 按货物类别的体积占比（装载分析） */
+const categoryStats = computed(() => {
+  const map = new Map<string, { count: number; vol: number }>()
+  for (const p of result.value?.placements ?? []) {
+    const s = map.get(p.cargoCode) ?? { count: 0, vol: 0 }
+    s.count++
+    s.vol += p.length * p.width * p.height
+    map.set(p.cargoCode, s)
+  }
+  const totalVol = [...map.values()].reduce((a, s) => a + s.vol, 0) || 1
+  return [...map.entries()]
+    .map(([code, s]) => ({ code, count: s.count, pct: (s.vol / totalVol) * 100, color: statColor(code) }))
+    .sort((a, b) => b.pct - a.pct)
+})
+
+/** 高度剖面：按 10 层统计件数 */
+const profileBars = computed(() => {
+  const r = result.value
+  if (!r || !r.placements.length) return []
+  const bins = 10
+  const counts = new Array<number>(bins).fill(0)
+  for (const p of r.placements) {
+    const idx = Math.min(bins - 1, Math.max(0, Math.floor(((p.z + p.height / 2) / r.containerHeight) * bins)))
+    counts[idx]++
+  }
+  const max = Math.max(...counts, 1)
+  return counts.map((n, i) => ({ level: i + 1, count: n, height: (n / max) * 100 }))
+})
 
 /* ---------- theme ---------- */
 function applyTheme(next: 'light' | 'dark'): void {
@@ -116,12 +214,14 @@ async function runPacking(): Promise<void> {
   overlayTitle.value = '正在计算装箱方案'
   overlayText.value = '调用本地装箱引擎 · 大件优先 · 6 向旋转'
   statusMessage.value = ''
+  const t0 = performance.now()
   try {
     const data = await invoke<PackResult>('pack_from_data', {
       container: container.value,
       cargo: items.value,
     })
     result.value = data
+    elapsedMs.value = performance.now() - t0
     await viewerRef.value?.reload(data.sourcePath)
     overlay.value = 'idle'
     statusMessage.value =
@@ -152,6 +252,11 @@ function onHovered(box: Placement | null): void {
 
 function onSelected(box: Placement | null): void {
   selected.value = box
+}
+
+function setView(preset: 'iso' | 'top' | 'front' | 'side' | 'reset'): void {
+  activeView.value = preset
+  viewerRef.value?.setView(preset)
 }
 
 /* ---------- CSV import ---------- */
@@ -253,7 +358,7 @@ async function importContainer(files: FileList | null): Promise<void> {
 onMounted(() => {
   let saved: string | null = null
   try { saved = localStorage.getItem('cargodeck-theme') } catch { /* noop */ }
-  applyTheme(saved === 'dark' || saved === 'light' ? saved : 'light')
+  applyTheme(saved === 'dark' || saved === 'light' ? saved : 'dark')
 })
 </script>
 
@@ -273,8 +378,13 @@ onMounted(() => {
   <div class="app">
     <header class="topbar">
       <div class="brand">
-        <div class="brand-mark">◈</div>
-        <div><b>CargoDeck</b><small>3D 装柜工作台 · 本地计算</small></div>
+        <div class="brand-mark">C</div>
+        <div><b>CARGO DECK</b><small>3D 装柜工作台 · 智能配载引擎</small></div>
+      </div>
+      <div class="top-meta">
+        <span class="top-tag accent">TASK-001</span>
+        <span class="top-tag mono">容器 {{ container.length }}×{{ container.width }}×{{ container.height }} cm</span>
+        <span class="top-tag"><span class="live"></span>LOCAL ENGINE</span>
       </div>
       <div class="top-actions">
         <button class="btn theme-btn" @click="toggleTheme" aria-label="切换深浅主题">
@@ -288,27 +398,60 @@ onMounted(() => {
       </div>
     </header>
 
+    <div class="kpi-strip">
+      <div class="kpi">
+        <span class="kpi-label">容积利用率 <em>VOLUME UTIL</em></span>
+        <span class="kpi-val">{{ utilization.toFixed(1) }}<small>%</small></span>
+        <span class="kpi-sub">已装 {{ loadedCount }} 件</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">装载完成度 <em>FULFILLMENT</em></span>
+        <span class="kpi-val">{{ fulfillment.toFixed(1) }}<small>%</small></span>
+        <span class="kpi-sub">{{ loadedCount }} / {{ totalPieces }} 件</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">重心偏移 <em>COG SHIFT</em></span>
+        <span class="kpi-val">{{ cogShift }}<small>%</small></span>
+        <span class="kpi-sub">水平偏移 · 相对容器中心</span>
+      </div>
+      <div class="kpi" :class="result && unplacedCount === 0 && boundsViolations === 0 && overlapCount === 0 ? 'ok' : result ? 'warn' : ''">
+        <span class="kpi-label">约束状态 <em>CONSTRAINT</em></span>
+        <span class="kpi-val txt">{{ !result ? '待计算' : unplacedCount === 0 && boundsViolations === 0 && overlapCount === 0 ? '合规' : '待复核' }}</span>
+        <span class="kpi-sub">越界 {{ boundsViolations }} · 重叠 {{ overlapCount }}</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">最大堆高 <em>STACK HEIGHT</em></span>
+        <span class="kpi-val">{{ fmt(stackHeight) }}<small>cm</small></span>
+        <span class="kpi-sub">占容器高 {{ stackPct }}%</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">计算耗时 <em>ELAPSED</em></span>
+        <span class="kpi-val">{{ elapsedMs ? (elapsedMs / 1000).toFixed(2) : '—' }}<small>s</small></span>
+        <span class="kpi-sub">本地引擎 · 单次求解</span>
+      </div>
+    </div>
+
     <main class="workspace">
       <!-- LEFT -->
       <aside class="panel">
         <section class="card">
           <div class="card-head">
             <h2>容器尺寸</h2>
+            <span class="en">CONTAINER · CM</span>
             <div class="head-actions">
-              <span class="tag">CM</span>
               <button class="btn tiny" @click="containerFileInput?.click()" aria-label="导入容器尺寸文件" title="导入容器尺寸文件">
-                <svg class="icon" style="width:12px;height:12px"><use href="#i-upload" /></svg>导入
+                <svg class="icon" style="width:11px;height:11px"><use href="#i-upload" /></svg>导入
               </button>
             </div>
           </div>
           <div class="card-body">
             <div class="dim-row">
-              <label class="field"><span>长 Length</span><input v-model.number="container.length" type="number" min="1" /></label>
-              <label class="field"><span>宽 Width</span><input v-model.number="container.width" type="number" min="1" /></label>
-              <label class="field"><span>高 Height</span><input v-model.number="container.height" type="number" min="1" /></label>
+              <label class="field"><span>长 L</span><input v-model.number="container.length" type="number" min="1" /></label>
+              <label class="field"><span>宽 W</span><input v-model.number="container.width" type="number" min="1" /></label>
+              <label class="field"><span>高 H</span><input v-model.number="container.height" type="number" min="1" /></label>
             </div>
             <div class="hint-line">
-              <svg class="icon" style="width:13px;height:13px"><use href="#i-box" /></svg>容积 <b>{{ fmt(volume) }}</b> cm³
+              <svg class="icon" style="width:12px;height:12px"><use href="#i-box" /></svg>容积 <b>{{ fmt(volume) }}</b> cm³
             </div>
             <input ref="containerFileInput" type="file" accept=".csv,.txt,text/csv" hidden @change="importContainer(($event.target as HTMLInputElement).files); ($event.target as HTMLInputElement).value = ''" />
             <div class="import-status" role="status" aria-live="polite">
@@ -321,18 +464,17 @@ onMounted(() => {
         <section class="card grow">
           <div class="card-head">
             <h2>货物清单</h2>
+            <span class="en">MANIFEST</span>
             <div class="head-actions">
               <button class="btn tiny" @click="cargoFileInput?.click()" aria-label="导入货物清单文件" title="导入货物清单文件">
-                <svg class="icon" style="width:12px;height:12px"><use href="#i-upload" /></svg>导入
+                <svg class="icon" style="width:11px;height:11px"><use href="#i-upload" /></svg>导入
               </button>
-              <button class="btn tiny" @click="addItem"><svg class="icon" style="width:12px;height:12px"><use href="#i-plus" /></svg>添加</button>
+              <button class="btn tiny" @click="addItem"><svg class="icon" style="width:11px;height:11px"><use href="#i-plus" /></svg>添加</button>
             </div>
           </div>
-          <div class="card-body import-body">
-            <input ref="cargoFileInput" type="file" accept=".csv,.txt,text/csv" multiple hidden @change="importCargo(($event.target as HTMLInputElement).files); ($event.target as HTMLInputElement).value = ''" />
-          </div>
+          <input ref="cargoFileInput" type="file" accept=".csv,.txt,text/csv" multiple hidden @change="importCargo(($event.target as HTMLInputElement).files); ($event.target as HTMLInputElement).value = ''" />
           <div class="table-wrap">
-            <table class="grid">
+            <table class="grid fixed manifest-table">
               <thead><tr><th>编码</th><th class="num">长</th><th class="num">宽</th><th class="num">高</th><th class="num">件数</th><th></th></tr></thead>
               <tbody>
                 <tr v-for="(item, index) in items" :key="index">
@@ -341,27 +483,33 @@ onMounted(() => {
                   <td class="num"><input v-model.number="item.width" type="number" min="1" aria-label="宽" /></td>
                   <td class="num"><input v-model.number="item.height" type="number" min="1" aria-label="高" /></td>
                   <td class="num"><input v-model.number="item.qty" type="number" min="0" aria-label="件数" /></td>
-                  <td><button class="btn icon-only" :disabled="items.length <= 1" @click="removeItem(index)" title="删除这一行" aria-label="删除"><svg class="icon" style="width:13px;height:13px"><use href="#i-trash" /></svg></button></td>
+                  <td><button class="btn icon-only" :disabled="items.length <= 1" @click="removeItem(index)" title="删除这一行" aria-label="删除"><svg class="icon" style="width:12px;height:12px"><use href="#i-trash" /></svg></button></td>
                 </tr>
               </tbody>
             </table>
           </div>
           <div class="card-foot"><span>{{ items.length }} 类 · {{ totalPieces }} 件</span><span class="mono">输入即时修改</span></div>
         </section>
+
+        <section class="card">
+          <div class="card-head"><h2>装载策略</h2><span class="en">STRATEGY</span></div>
+          <div class="card-body">
+            <div class="strategy-grid">
+              <div class="strategy-cell"><small>SORT</small><b>大件优先</b></div>
+              <div class="strategy-cell"><small>ROTATION</small><b>6 向旋转</b></div>
+              <div class="strategy-cell"><small>CONSTRAINT</small><b>无重叠 · 边界内</b></div>
+              <div class="strategy-cell"><small>CONTAINER</small><b>自动择优</b></div>
+            </div>
+          </div>
+        </section>
       </aside>
 
-      <!-- RIGHT -->
+      <!-- CENTER -->
       <section class="panel">
-        <div class="metrics">
-          <div class="metric"><small>装入件数</small><b>{{ loadedCount }}<small> / {{ totalPieces }}</small></b></div>
-          <div class="metric"><small>体积利用率</small><b>{{ utilization.toFixed(1) }}<small>%</small></b></div>
-          <div class="metric" :class="{ warn: unplacedCount > 0 }"><small>未装入</small><b>{{ unplacedCount }}<small> 件</small></b></div>
-          <div class="metric"><small>装载高度</small><b>{{ fmt(stackHeight) }}<small> cm</small></b></div>
-        </div>
-
         <section class="card stage-card">
           <div class="card-head">
-            <h2><svg class="icon" style="width:13px;height:13px;vertical-align:-2px;margin-right:5px"><use href="#i-layers" /></svg>装箱结果</h2>
+            <h2>3D 装箱视图</h2>
+            <span class="en">3D VIEWPORT</span>
             <div class="legend">
               <span v-for="stat in stats" :key="stat.code"><i class="dot" :style="{ background: stat.color }" />{{ stat.code }}</span>
             </div>
@@ -369,8 +517,18 @@ onMounted(() => {
           <div class="stage">
             <ThreeViewer ref="viewerRef" @loaded="onViewerLoaded" @selected="onSelected" @hovered="onHovered" />
             <div class="corner tl">3D VIEW · X × Y × Z</div>
+            <div class="controls-hint">左键旋转 · 滚轮缩放 · 右键平移</div>
             <div class="corner br mono">{{ result ? `容器 ${result.containerLength} × ${result.containerWidth} × ${result.containerHeight} cm` : '—' }}</div>
             <div class="view-chip"><i></i><span>{{ result ? `已装入 ${loadedCount} / ${totalPieces}` : '等待生成' }}</span></div>
+            <div class="view-tools" role="toolbar" aria-label="视角预设">
+              <button :class="{ on: activeView === 'iso' }" @click="setView('iso')">等轴测</button>
+              <button :class="{ on: activeView === 'top' }" @click="setView('top')">俯视</button>
+              <button :class="{ on: activeView === 'front' }" @click="setView('front')">正视</button>
+              <button :class="{ on: activeView === 'side' }" @click="setView('side')">侧视</button>
+              <span class="tb-sep"></span>
+              <button @click="setView('reset')">复位</button>
+            </div>
+            <div class="stage-progress"><i :style="{ width: `${Math.min(100, fulfillment)}%` }"></i></div>
             <div v-if="statusMessage" class="load-status" :class="{ 'is-error': overlay === 'error' }">{{ statusMessage }}</div>
             <div class="stage-overlay" :class="{ show: overlay !== 'idle' }">
               <div class="overlay-inner">
@@ -381,34 +539,82 @@ onMounted(() => {
             </div>
           </div>
         </section>
+      </section>
 
-        <section class="card detail-card">
-          <div class="card-head"><h2>摆放明细</h2><span class="sub muted mono">{{ result ? `${result.placements.length} 条摆放记录` : '—' }}</span></div>
+      <!-- RIGHT -->
+      <aside class="panel">
+        <section class="card">
+          <div class="card-head"><h2>装载分析</h2><span class="en">VOLUME SHARE</span></div>
+          <div class="analysis-body">
+            <template v-if="categoryStats.length">
+              <div v-for="c in categoryStats" :key="c.code" class="bar-row">
+                <span class="k"><i class="dot" :style="{ background: c.color }" />{{ c.code }}</span>
+                <span class="bar-track"><i :style="{ width: `${c.pct}%`, background: c.color }"></i></span>
+                <span class="v">{{ c.pct.toFixed(0) }}% · {{ c.count }}件</span>
+              </div>
+            </template>
+            <span v-else class="muted" style="font-size:10px">生成方案后显示各类货物体积占比</span>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>高度剖面</h2><span class="en">HEIGHT PROFILE</span></div>
+          <div class="profile-body">
+            <template v-if="profileBars.length">
+              <div class="profile-bars">
+                <div v-for="b in profileBars" :key="b.level" class="profile-bar"
+                  :style="{ height: `${Math.max(3, b.height)}%` }" :title="`第 ${b.level} 层 · ${b.count} 件`"></div>
+              </div>
+              <div class="profile-axis"><span>底 0</span><span>{{ container.height }} cm 顶</span></div>
+            </template>
+            <span v-else class="muted" style="font-size:10px">生成方案后显示各高度层的件数分布</span>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>装载体检</h2><span class="en">INTEGRITY</span>
+            <span v-if="result" class="tag">{{ checks.every((c) => c.ok) ? '通过' : '复核' }}</span>
+          </div>
+          <div class="check-body">
+            <template v-if="checks.length">
+              <div v-for="c in checks" :key="c.name" class="check-row" :class="{ bad: !c.ok }">
+                <span class="st">{{ c.ok ? 'PASS' : 'WARN' }}</span>
+                <span>{{ c.name }}</span>
+                <span class="desc">{{ c.desc }}</span>
+              </div>
+            </template>
+            <span v-else class="muted" style="font-size:10px">生成方案后进行几何约束自检</span>
+          </div>
+        </section>
+
+        <section class="card grow detail-card">
+          <div class="card-head"><h2>摆放明细</h2><span class="en">PLACEMENTS</span><span class="sub muted mono">{{ result ? `${result.placements.length} 条` : '—' }}</span></div>
           <div class="table-wrap">
-            <table class="grid">
-              <thead><tr><th class="num">#</th><th>编码</th><th class="num">X</th><th class="num">Y</th><th class="num">Z</th><th class="num">摆放尺寸 (长×宽×高)</th></tr></thead>
+            <table class="grid fixed placements-table">
+              <thead><tr><th class="num">#</th><th>编码</th><th class="num">X</th><th class="num">Y</th><th class="num">Z</th><th class="num">尺寸</th></tr></thead>
               <tbody>
                 <tr v-for="(p, index) in result?.placements ?? []" :key="p.no" :class="{ active: selected?.no === p.no }">
                   <td class="num muted">{{ index + 1 }}</td>
                   <td><i class="dot" :style="{ background: statColor(p.cargoCode) }" />{{ p.cargoCode }}</td>
                   <td class="num">{{ fmt(p.x) }}</td><td class="num">{{ fmt(p.y) }}</td><td class="num">{{ fmt(p.z) }}</td>
-                  <td class="num">{{ fmt(p.length) }} × {{ fmt(p.width) }} × {{ fmt(p.height) }}</td>
+                  <td class="num">{{ fmt(p.length) }}×{{ fmt(p.width) }}×{{ fmt(p.height) }}</td>
                 </tr>
               </tbody>
             </table>
           </div>
         </section>
-      </section>
+      </aside>
     </main>
   </div>
 </template>
 
 <style scoped>
 .load-status {
-  position: absolute; left: 12px; top: 30px; z-index: 6;
-  padding: 4px 9px; border-radius: 5px; font-size: 11px;
-  color: var(--ok); background: var(--surface); border: 1px solid var(--line);
-  box-shadow: var(--sh-1); pointer-events: none;
+  position: absolute; left: 10px; top: 26px; z-index: 6;
+  padding: 3px 7px; font-size: 10px;
+  color: var(--ok); background: var(--surface); border: 1px solid var(--line-2);
+  pointer-events: none;
 }
 .load-status.is-error { color: var(--danger); }
 </style>
